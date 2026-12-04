@@ -87,7 +87,14 @@ Status IDs that GoProBuddy reads:
 **[HERO9]** With no SD card, both `/gopro/media/list` and `/gp/gpMediaList` return 404 with `{"message":"Unknown Error."}`. GoProBuddy checks status 33 to explain this to the user.
 
 ### Shutter  [OGP]
-`GET /gopro/camera/shutter/start` and `GET /gopro/camera/shutter/stop`.
+`GET /gopro/camera/shutter/start` and `GET /gopro/camera/shutter/stop` (HERO10 and later).
+
+**[HERO9]** These return 404. The HTTP server stops while the camera is encoding, so the shutter only works over BLE: write `03 01 01 01` (start) or `03 01 01 00` (stop) to the Command characteristic; the reply `02 01 00` means success. While it records, every HTTP request times out, so GoProBuddy keeps the camera awake over BLE and doesn't treat the silence as a lost connection. Don't use the legacy `/gp/gpControl/command/shutter?p=1` on HERO9: it returns 500 after about 8 s and leaves a 27 KB empty clip on the card.
+
+### Power off  [OGP]
+BLE: write `01 05` to the Command characteristic; the reply is `02 05 00`. HTTP fallback: `GET /gp/gpControl/command/system/sleep`.
+
+**[HERO9]** After this the camera stops advertising over BLE completely (checked with 45 s of scanning), although the spec says sleeping cameras keep advertising. It can't be woken from the PC; use the side button.
 
 ---
 
@@ -113,9 +120,11 @@ The current values are under `settings` in `/gopro/camera/state`.
 ---
 
 ## 5. Live preview  [OGP]
-1. `GET /gopro/camera/stream/start?port=8556`
+1. `GET /gopro/camera/stream/start?port=8554`
 2. Every 2.5 s, send the UDP datagram `_GPHD_:0:0:2:0.000000\n` to `10.5.5.9:8554`, or the stream stops.
-3. Receive **MPEG-TS** (H.264) on local UDP port **8556**. GoProBuddy decodes it with `ffmpeg`.
+3. Receive **MPEG-TS** (H.264) on local UDP port **8554**. GoProBuddy decodes it with `ffmpeg`.
+
+**[HERO9]** The camera answers 200 to any `port` but always streams to 8554 (Open GoPro 1.0 has no port parameter), so GoProBuddy always asks for 8554.
 4. `GET /gopro/camera/stream/stop`
 
 ---

@@ -2,6 +2,7 @@ package gopro
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,13 @@ func TestCommands(t *testing.T) {
 	}
 }
 
+func TestShutterNeedsBLE(t *testing.T) {
+	_, c := newFakeCamera(t) // no shutter routes: 404, like HERO9
+	if err := c.SetShutter(context.Background(), true); !errors.Is(err, ErrShutterNeedsBLE) {
+		t.Fatalf("err = %v, want ErrShutterNeedsBLE", err)
+	}
+}
+
 func TestListMediaFallback(t *testing.T) {
 	fc, c := newFakeCamera(t)
 	fc.handle("/gp/gpMediaList", `{"media":[{"d":"100GOPRO","fs":[{"n":"GOPR0001.JPG","s":"10"}]}]}`)
@@ -179,7 +187,8 @@ func TestThumbnail(t *testing.T) {
 	fc, c := newFakeCamera(t)
 	m := MediaItem{Dir: "100GOPRO", Name: "G 1&.JPG"}
 	fc.routes["/gopro/media/thumbnail"] = func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("path") != m.Path() {
+		// Like HERO9 firmware, refuse an escaped "/" between folder and file.
+		if r.URL.Query().Get("path") != m.Path() || strings.Contains(r.URL.RawQuery, "%2F") {
 			http.Error(w, "bad path", 400)
 			return
 		}
@@ -281,7 +290,7 @@ func TestStreamStartFallbacks(t *testing.T) {
 		t.Fatalf("port=%d err=%v", port, err)
 	}
 	fc.handle("/gopro/camera/stream/start", "{}")
-	if port, err := c.startStream(ctx); err != nil || port != 8556 {
+	if port, err := c.startStream(ctx); err != nil || port != 8554 || fc.hits[len(fc.hits)-1] != "/gopro/camera/stream/start?port=8554" {
 		t.Fatalf("port=%d err=%v", port, err)
 	}
 }

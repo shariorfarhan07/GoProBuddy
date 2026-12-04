@@ -1,6 +1,12 @@
 package gopro
 
-import "testing"
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 func TestParseMediaList(t *testing.T) {
 	body := []byte(`{"id":"1","media":[{"d":"100GOPRO","fs":[
@@ -26,5 +32,24 @@ func TestParseMediaList(t *testing.T) {
 	c := NewClient("")
 	if got := c.FileURL(items[0]); got != "http://10.5.5.9:8080/videos/DCIM/100GOPRO/GX010001.MP4" {
 		t.Errorf("FileURL = %s", got)
+	}
+}
+
+func TestCameraTimeIsLocalWallClock(t *testing.T) {
+	// 1796429282 reads as 2026-12-05 00:08:02 "UTC": a clip shot at 00:08 on a camera in
+	// UTC+6. That is the camera's local clock, not a real instant.
+	got := cameraTime(1796429282)
+	if got.Location() != time.Local || got.Hour() != 0 || got.Minute() != 8 || got.Day() != 5 {
+		t.Fatalf("got %v, want 2026-12-05 00:08:02 local", got)
+	}
+}
+
+func TestDownloadSkipNilProgress(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.MP4"), []byte("xyz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewClient("127.0.0.1:1").Download(context.Background(), MediaItem{Dir: "100GOPRO", Name: "a.MP4", Size: 3}, dir, nil); err != nil {
+		t.Fatal(err)
 	}
 }

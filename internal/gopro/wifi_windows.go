@@ -52,19 +52,26 @@ func JoinWiFi(ssid, password string) error {
 	if err := run("wlan", "add", "profile", "filename="+path, "user=current"); err != nil {
 		return err
 	}
-	if err := run("wlan", "connect", "name="+ssid, "ssid="+ssid); err != nil {
-		return err
-	}
-	// "netsh wlan connect" only queues the request; wait until Windows is really on the
-	// camera network, otherwise the first HTTP requests go out over another adapter.
-	deadline := time.Now().Add(25 * time.Second)
+	// "netsh wlan connect" only queues one attempt, and it fails quietly if the network isn't
+	// broadcasting yet. A HERO9 can take 30 s or more to bring its access point up after the
+	// BLE "Wi-Fi on" command, so ask again every few seconds until Windows is on the camera
+	// network (otherwise the first HTTP requests would go out over another adapter).
+	start := time.Now()
+	deadline := start.Add(60 * time.Second)
+	var lastAsk time.Time
 	for time.Now().Before(deadline) {
-		time.Sleep(time.Second)
 		state, cur := wifiState()
 		if state == "connected" && cur == ssid && hasCameraAddress() {
-			diag.Logf("wifi", "on %q with an address on the camera network", ssid)
+			diag.Logf("wifi", "on %q with an address on the camera network after %v", ssid, time.Since(start).Round(time.Second))
 			return nil
 		}
+		if time.Since(lastAsk) >= 8*time.Second && (state != "connected" || cur != ssid) {
+			if err := run("wlan", "connect", "name="+ssid, "ssid="+ssid); err != nil {
+				return err
+			}
+			lastAsk = time.Now()
+		}
+		time.Sleep(time.Second)
 	}
 	state, cur := wifiState()
 	return fmt.Errorf("Windows did not finish joining %q (Wi-Fi is %s%s)", ssid, state, map[bool]string{true: " to " + cur, false: ""}[cur != ""])

@@ -2,6 +2,7 @@ package gopro
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -53,13 +54,42 @@ func FindFFmpeg() (string, error) {
 	return "", errNoFFmpeg
 }
 
+// frameThumbnail has ffmpeg read one frame of m straight from the camera's file server (it
+// only fetches the byte ranges it needs) and returns it as a small JPEG.
+func (c *Client) frameThumbnail(ctx context.Context, m MediaItem) ([]byte, error) {
+	ffmpeg, err := FindFFmpeg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if m.IsVideo() {
+		args = append(args, "-ss", "0.5") // past a possible black first frame
+	}
+	args = append(args, "-i", c.FileURL(m), "-frames:v", "1", "-vf", "scale=320:-2",
+		"-f", "image2pipe", "-c:v", "mjpeg", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	hideWindow(cmd)
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg: %v: %.200s", err, stderr.String())
+	}
+	if out.Len() == 0 {
+		return nil, errors.New("ffmpeg produced no frame")
+	}
+	return out.Bytes(), nil
+}
+
 // startStream asks the camera to start the UDP preview and returns the local port it streams to.
 func (c *Client) startStream(ctx context.Context) (int, error) {
-	// Current API (HERO9+): stream to port 8556.
+	// Current API (HERO9+). HERO9 (Open GoPro 1.0) accepts a port parameter but ignores it and
+	// always streams to 8554, the documented default, so ask for 8554 on every camera.
 	_, _ = c.get(ctx, "/gopro/camera/stream/stop")
-	if _, err := c.get(ctx, "/gopro/camera/stream/start?port=8556"); err == nil {
-		diag.Logf("stream", "preview started with the current API on port 8556")
-		return 8556, nil
+	if _, err := c.get(ctx, "/gopro/camera/stream/start?port=8554"); err == nil {
+		diag.Logf("stream", "preview started with the current API on port 8554")
+		return 8554, nil
 	}
 	// Older gpControl cameras stream to 8554.
 	if _, err := c.get(ctx, "/gp/gpControl/execute?p1=gpStream&a1=proto_v2&c1=restart"); err == nil {

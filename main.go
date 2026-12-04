@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -101,6 +102,7 @@ type App struct {
 
 	// widgets (UI goroutine only)
 	scanBtn, wifiBtn, recordBtn  widget.Clickable
+	powerOffBtn                  widget.Clickable
 	navBtns                      [pageCount]widget.Clickable
 	filterBtns                   [filterCount]widget.Clickable
 	refreshBtn, selectAllBtn     widget.Clickable
@@ -129,6 +131,8 @@ type App struct {
 	mu           sync.Mutex
 	client       *gopro.Client
 	ble          *gopro.BLECamera
+	bleRecording bool      // recording was started over BLE; a HERO9's HTTP server is down until it stops
+	bleRecSince  time.Time // when bleRecording was set
 	connected    bool
 	busy         string // non-empty while a connect/scan is running
 	status       gopro.Status
@@ -380,10 +384,13 @@ func (a *App) handleInput(gtx layout.Context) {
 	}
 	if a.wifiBtn.Clicked(gtx) {
 		ip := a.ipEditor.Text()
-		go a.connectWiFi(ip)
+		go a.connectByIP(ip)
 	}
 	if a.recordBtn.Clicked(gtx) {
 		go a.toggleRecord()
+	}
+	if a.powerOffBtn.Clicked(gtx) {
+		go a.powerOff()
 	}
 	if a.refreshBtn.Clicked(gtx) {
 		go a.refreshMedia()
@@ -458,6 +465,20 @@ func (a *App) handleInput(gtx layout.Context) {
 	}
 }
 
+// connectByIP connects to a camera the PC can already reach, ignoring repeat clicks while a
+// connect or scan is running (each click used to start another 15-second attempt).
+func (a *App) connectByIP(ip string) {
+	a.mu.Lock()
+	if a.busy != "" {
+		a.mu.Unlock()
+		return
+	}
+	a.busy = "Connecting…"
+	a.mu.Unlock()
+	defer a.setBusy("")
+	a.connectWiFi(ip)
+}
+
 func (a *App) setBusy(s string) {
 	a.mu.Lock()
 	a.busy = s
@@ -490,7 +511,7 @@ func (a *App) scan() {
 	n := len(a.found)
 	a.mu.Unlock()
 	if n == 0 {
-		a.logf("No camera found. Turn the camera on; for first use put it in pairing mode (Preferences → Wireless → Connect Device).")
+		a.logf("No camera found. Turn the camera on; for first use put it in pairing mode (Preferences → Wireless → Connect Device). If your phone's GoPro Quik app is connected, close it and turn off the phone's Bluetooth: the camera accepts one Bluetooth connection and hides from everything else while it has one.")
 	}
 }
 
@@ -529,8 +550,32 @@ func (a *App) connectBLE(cam gopro.FoundCamera) {
 
 	a.logf("Turning on camera Wi-Fi…")
 	if err := b.EnableWiFi(); err != nil {
-		a.logf("%v", err)
-		return
+		a.mu.Lock()
+		reused := a.ble == b
+		a.mu.Unlock()
+		if !reused {
+			a.logf("%v", err)
+			return
+		}
+		// The kept link died (e.g. the camera powered off). Drop it without Disconnect,
+		// which can crash tinygo bluetooth on a closed link, and connect afresh.
+		diag.Logf("ble", "kept link is dead (%v); reconnecting", err)
+		a.mu.Lock()
+		a.ble = nil
+		a.mu.Unlock()
+		a.logf("Bluetooth link was lost; reconnecting to %s…", cam.Name)
+		nb, cerr := gopro.Connect(cam)
+		if cerr != nil {
+			a.logf("Bluetooth connect failed: %v", cerr)
+			return
+		}
+		a.mu.Lock()
+		a.ble, b = nb, nb
+		a.mu.Unlock()
+		if err := b.EnableWiFi(); err != nil {
+			a.logf("%v", err)
+			return
+		}
 	}
 	ssid, pass, err := b.WiFiCredentials()
 	if err != nil {
@@ -567,6 +612,7 @@ func (a *App) connectWiFi(ip string) {
 	a.mu.Lock()
 	a.client = c
 	a.connected = true
+	a.bleRecording = false
 	if a.stopKeep != nil {
 		a.stopKeep()
 	}
@@ -584,13 +630,31 @@ func (a *App) keepAlive(ctx context.Context, c *gopro.Client) {
 	defer t.Stop()
 	fails := 0
 	for {
-		_ = c.KeepAlive(ctx)
 		a.mu.Lock()
-		b := a.ble
+		b, bleRec, since := a.ble, a.bleRecording, a.bleRecSince
 		a.mu.Unlock()
 		if b != nil {
 			_ = b.KeepAlive()
 		}
+		// Once HTTP answers again (a HERO10+ always does; a HERO9 when recording was stopped on
+		// the camera itself), go back to normal polling, which reads the real recording state.
+		if bleRec && time.Since(since) > 10*time.Second && c.Ping(ctx) == nil {
+			a.mu.Lock()
+			a.bleRecording, bleRec = false, false
+			a.mu.Unlock()
+			diag.Logf("camera", "HTTP answering during BLE recording; resuming status polls")
+		}
+		if bleRec {
+			// A HERO9 serves no HTTP while it records; BLE keeps it awake, so skip the polls
+			// (they would only time out) and keep showing it as connected and recording.
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			continue
+		}
+		_ = c.KeepAlive(ctx)
 		st, err := c.Status(ctx)
 		a.mu.Lock()
 		if err == nil {
@@ -636,23 +700,90 @@ func (a *App) toggleRecord() {
 		return
 	}
 	a.mu.Lock()
-	rec := a.status.Recording
+	rec, b := a.status.Recording, a.ble
 	a.mu.Unlock()
-	if err := c.SetShutter(context.Background(), !rec); err != nil {
-		a.logf("Shutter: %v", err)
-		return
+	// Prefer Bluetooth: it works on every model, and HERO9 has no HTTP shutter at all.
+	viaBLE := false
+	if b != nil {
+		err := b.SetShutter(!rec)
+		if err == nil {
+			viaBLE = true
+		} else {
+			diag.Logf("camera", "BLE shutter failed, trying HTTP: %v", err)
+		}
+	}
+	if !viaBLE {
+		if err := c.SetShutter(context.Background(), !rec); err != nil {
+			a.logf("Shutter: %v", err)
+			return
+		}
 	}
 	a.mu.Lock()
 	a.status.Recording = !rec
+	a.bleRecording, a.bleRecSince = viaBLE && !rec, time.Now()
 	a.mu.Unlock()
 	a.win.Invalidate()
 	if rec {
 		a.logf("Recording stopped.")
-		time.Sleep(1500 * time.Millisecond)
+		// A HERO9 takes a few seconds to bring its HTTP server back after recording.
+		for i := 0; i < 15 && c.Ping(context.Background()) != nil; i++ {
+			time.Sleep(time.Second)
+		}
 		a.refreshMedia()
 	} else {
 		a.logf("Recording started.")
 	}
+}
+
+// powerOff puts the camera to sleep and disconnects. Bluetooth is preferred; HTTP is the fallback.
+func (a *App) powerOff() {
+	c := a.currentClient()
+	a.mu.Lock()
+	b, rec, dl := a.ble, a.status.Recording, a.dlActive
+	a.mu.Unlock()
+	switch {
+	case c == nil && b == nil:
+		a.logf("Not connected.")
+		return
+	case rec:
+		a.logf("Stop recording before turning the camera off.")
+		return
+	case dl:
+		a.logf("Wait for the downloads to finish, or cancel them, before turning the camera off.")
+		return
+	}
+	a.mu.Lock()
+	if a.previewCnl != nil {
+		a.previewCnl()
+	}
+	a.mu.Unlock()
+	err := errors.New("no link")
+	if b != nil {
+		err = b.Sleep()
+	}
+	if err != nil && c != nil {
+		diag.Logf("camera", "BLE sleep unavailable (%v), trying HTTP", err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = c.Sleep(ctx)
+		cancel()
+	}
+	if err != nil {
+		a.logf("Could not turn the camera off: %v", err)
+		return
+	}
+	a.mu.Lock()
+	if a.stopKeep != nil {
+		a.stopKeep()
+		a.stopKeep = nil
+	}
+	// The camera drops the link as it sleeps; forget it without Disconnect (see connect).
+	a.ble = nil
+	a.connected, a.bleRecording = false, false
+	a.mu.Unlock()
+	a.win.Invalidate()
+	// The Open GoPro spec says a sleeping camera keeps advertising, but a HERO9 (fw 1.72) goes
+	// silent on BLE, so the side button is the only sure way back.
+	a.logf("Camera turned off. Press its side button to turn it back on.")
 }
 
 func (a *App) refreshMedia() {
@@ -872,7 +1003,7 @@ func (a *App) connectUSB() {
 		return
 	}
 	a.logf("GoPro found on USB at %s.", ip)
-	a.connectWiFi(ip)
+	a.connectByIP(ip)
 }
 
 func (a *App) loadSettings() {
@@ -1400,6 +1531,11 @@ func (a *App) cameraCard(gtx C, busy string, connected bool, st gopro.Status) D 
 							}
 							gtx.Constraints.Min.X = gtx.Constraints.Max.X
 							return a.button(&a.recordBtn, txt, colRed, true)(gtx)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx C) D {
+							gtx.Constraints.Min.X = gtx.Constraints.Max.X
+							return a.ghost(&a.powerOffBtn, "Turn off camera", !st.Recording)(gtx)
 						}),
 					)
 				})

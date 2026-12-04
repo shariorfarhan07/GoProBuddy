@@ -139,7 +139,15 @@ func Connect(cam FoundCamera) (*BLECamera, error) {
 	}
 	diag.Logf("ble", "GATT connected, discovering services")
 	c := &BLECamera{Address: cam.Address, dev: dev, resp: make(chan []byte, 8)}
-	if err := c.discover(); err != nil {
+	err = c.discover()
+	if err != nil && strings.Contains(err.Error(), "could not retrieve device services") {
+		// Windows sometimes fails the first discovery right after connecting, e.g. while the
+		// camera is still busy with another link. A second try a moment later usually works.
+		diag.Logf("ble", "discovery failed (%v); retrying once", err)
+		time.Sleep(2 * time.Second)
+		err = c.discover()
+	}
+	if err != nil {
 		diag.Logf("ble", "discovery failed: %v", err)
 		// Do not call dev.Disconnect here: in tinygo bluetooth v0.16 on Windows it
 		// crashes the process when service discovery failed. Windows drops the
@@ -210,17 +218,27 @@ func (c *BLECamera) write(ch bluetooth.DeviceCharacteristic, payload ...byte) er
 
 // EnableWiFi turns on the camera's access point (command 0x17, value 1).
 func (c *BLECamera) EnableWiFi() error {
+	for len(c.resp) > 0 { // drop stale notifications, e.g. a keep-alive reply
+		<-c.resp
+	}
 	if err := c.write(c.command, 0x17, 0x01, 0x01); err != nil {
 		diag.Logf("ble", "AP enable command write failed: %v", err)
 		return fmt.Errorf("enable Wi-Fi: %w", err)
 	}
-	select {
-	case b := <-c.resp:
-		diag.Logf("ble", "AP enable response: % x", b)
-	case <-time.After(3 * time.Second):
-		diag.Logf("ble", "no response to AP enable within 3s, continuing")
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case b := <-c.resp:
+			if len(b) < 2 || b[1] != 0x17 {
+				continue // a reply to some other command
+			}
+			diag.Logf("ble", "AP enable response: % x", b)
+			return nil
+		case <-deadline:
+			diag.Logf("ble", "no response to AP enable within 3s, continuing")
+			return nil
+		}
 	}
-	return nil
 }
 
 // WiFiCredentials reads the camera's access point SSID and password.
@@ -241,6 +259,63 @@ func (c *BLECamera) WiFiCredentials() (ssid, password string, err error) {
 	}
 	diag.Logf("ble", "camera Wi-Fi SSID %q, password %s", ssid, diag.Redact(password))
 	return ssid, password, nil
+}
+
+// SetShutter starts or stops recording over BLE (command 0x01; docs/PROTOCOL.md §3).
+// HERO9 cannot do this over Wi-Fi: its HTTP server stops while the camera is encoding.
+func (c *BLECamera) SetShutter(on bool) error {
+	v := byte(0)
+	if on {
+		v = 1
+	}
+	for len(c.resp) > 0 { // drop stale notifications, e.g. a late keep-alive reply
+		<-c.resp
+	}
+	if err := c.write(c.command, 0x01, 0x01, v); err != nil {
+		diag.Logf("ble", "shutter on=%v write failed: %v", on, err)
+		return fmt.Errorf("shutter: %w", err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case b := <-c.resp:
+			// Response: [length, command id 0x01, result], result 0 = success.
+			if len(b) < 3 || b[1] != 0x01 {
+				continue
+			}
+			diag.Logf("ble", "shutter on=%v response: % x", on, b)
+			if b[2] != 0 {
+				return fmt.Errorf("camera refused the shutter command (code %d); is it in a menu or out of card space?", b[2])
+			}
+			return nil
+		case <-deadline:
+			diag.Logf("ble", "shutter on=%v: no response within 5s", on)
+			return errors.New("shutter: the camera did not answer over Bluetooth")
+		}
+	}
+}
+
+// Sleep turns the camera off (command 0x05; reply 02 05 00). The Open GoPro spec says it keeps
+// advertising afterwards so a BLE connect can wake it, but a HERO9 stops advertising entirely.
+func (c *BLECamera) Sleep() error {
+	for len(c.resp) > 0 {
+		<-c.resp
+	}
+	if err := c.write(c.command, 0x05); err != nil {
+		diag.Logf("ble", "sleep write failed: %v", err)
+		return fmt.Errorf("turn off: %w", err)
+	}
+	select {
+	case b := <-c.resp:
+		diag.Logf("ble", "sleep response: % x", b)
+		if len(b) >= 3 && b[1] == 0x05 && b[2] != 0 {
+			return fmt.Errorf("camera refused to turn off (code %d)", b[2])
+		}
+	case <-time.After(3 * time.Second):
+		// The camera may power down before its reply arrives.
+		diag.Logf("ble", "no sleep response within 3s")
+	}
+	return nil
 }
 
 // KeepAlive must be sent every few seconds or the camera powers down (setting 0x5B = 0x42).

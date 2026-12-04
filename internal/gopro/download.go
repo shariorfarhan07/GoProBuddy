@@ -24,7 +24,9 @@ func (c *Client) Download(ctx context.Context, m MediaItem, dir string, progress
 	final := filepath.Join(dir, m.Name)
 	if fi, err := os.Stat(final); err == nil && (m.Size == 0 || fi.Size() == m.Size) {
 		diag.Logf("download", "%s already saved (%d bytes), skipping", m.Path(), fi.Size())
-		progress(fi.Size(), fi.Size())
+		if progress != nil {
+			progress(fi.Size(), fi.Size())
+		}
 		return final, nil
 	}
 	part := final + ".part"

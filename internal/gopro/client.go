@@ -5,6 +5,7 @@ package gopro
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -164,7 +165,19 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return st, nil
 }
 
-// SetShutter starts or stops recording.
+// Sleep turns the camera off over Wi-Fi with the gpControl command (HERO9 and later accept it).
+// Prefer BLECamera.Sleep when there is a BLE link.
+func (c *Client) Sleep(ctx context.Context) error {
+	_, err := c.get(ctx, "/gp/gpControl/command/system/sleep")
+	diag.Logf("camera", "sleep over HTTP: err=%v", err)
+	return err
+}
+
+// ErrShutterNeedsBLE means the camera has no HTTP shutter (HERO9: its HTTP server stops while
+// it records), so recording has to be started and stopped over Bluetooth.
+var ErrShutterNeedsBLE = errors.New("this camera can only start and stop recording over Bluetooth: connect it with Scan instead of by IP or USB")
+
+// SetShutter starts or stops recording over HTTP (HERO10 and later).
 func (c *Client) SetShutter(ctx context.Context, on bool) error {
 	p := "/gopro/camera/shutter/stop"
 	if on {
@@ -172,6 +185,9 @@ func (c *Client) SetShutter(ctx context.Context, on bool) error {
 	}
 	_, err := c.get(ctx, p)
 	diag.Logf("camera", "shutter on=%v: err=%v", on, err)
+	if err != nil && strings.Contains(err.Error(), "404") {
+		return ErrShutterNeedsBLE
+	}
 	return err
 }
 
@@ -227,6 +243,14 @@ func (c *Client) ListMedia(ctx context.Context) ([]MediaItem, error) {
 	return items, nil
 }
 
+// cameraTime converts a media-list timestamp. The camera has no time zone: it writes its local
+// clock as if it were UTC (a clip shot at 00:08 in UTC+6 says 00:08 UTC), so read the digits as
+// this PC's local time.
+func cameraTime(sec int64) time.Time {
+	u := time.Unix(sec, 0).UTC()
+	return time.Date(u.Year(), u.Month(), u.Day(), u.Hour(), u.Minute(), u.Second(), 0, time.Local)
+}
+
 func parseMediaList(body []byte) ([]MediaItem, error) {
 	var ml struct {
 		Media []struct {
@@ -248,7 +272,7 @@ func parseMediaList(body []byte) ([]MediaItem, error) {
 		for _, f := range d.Fs {
 			size, _ := strconv.ParseInt(f.S, 10, 64)
 			cre, _ := strconv.ParseInt(f.Cre, 10, 64)
-			item := MediaItem{Dir: d.D, Name: f.N, Size: size, Created: time.Unix(cre, 0)}
+			item := MediaItem{Dir: d.D, Name: f.N, Size: size, Created: cameraTime(cre)}
 			first, errB := strconv.Atoi(f.B)
 			last, errL := strconv.Atoi(f.L)
 			dot := strings.LastIndex(f.N, ".")
@@ -269,9 +293,10 @@ func parseMediaList(body []byte) ([]MediaItem, error) {
 	return out, nil
 }
 
-// ThumbnailURL returns a small JPEG preview of a media file.
+// ThumbnailURL returns a small JPEG preview of a media file. The "/" between folder and file
+// must stay literal: HERO9 firmware answers 400 Bad Request to path=100GOPRO%2FGX010001.MP4.
 func (c *Client) ThumbnailURL(m MediaItem) string {
-	return c.base() + "/gopro/media/thumbnail?path=" + url.QueryEscape(m.Path())
+	return c.base() + "/gopro/media/thumbnail?path=" + url.QueryEscape(m.Dir) + "/" + url.QueryEscape(m.Name)
 }
 
 // FileURL is where the full-resolution file is served (port 8080, videos/DCIM).
@@ -291,6 +316,16 @@ func (c *Client) Thumbnail(ctx context.Context, m MediaItem) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// The camera builds thumbnails from the .THM/.LRV files it writes beside each clip. If
+		// those were deleted (e.g. on a card reader) it has none, so take a frame from the file.
+		if b, ferr := c.frameThumbnail(ctx, m); ferr == nil {
+			return b, nil
+		} else {
+			diag.Logf("media", "thumbnail %s: camera has none (404), and the frame fallback failed: %v", m.Path(), ferr)
+		}
+		return nil, fmt.Errorf("thumbnail: %s", resp.Status)
+	}
 	if resp.StatusCode != http.StatusOK {
 		diag.Logf("media", "thumbnail %s: %s", m.Path(), resp.Status)
 		return nil, fmt.Errorf("thumbnail: %s", resp.Status)
